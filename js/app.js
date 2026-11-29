@@ -1,6 +1,7 @@
 import { analyzePrimers } from './analysis.js';
-import { designPrimers, DEFAULT_DESIGN, pairsToCsv } from './design.js';
-import { evaluateAll, summarize, EVAL_DESIGN, KS, NEAR_TOL } from './evaluate.js';
+import { designPrimers, DEFAULT_DESIGN, pairsToCsv, validateSettings } from './design.js';
+import { evaluateEntryPool, summarizePool } from './evaluate.js';
+import { POOL_SETTINGS, designRanked } from './rerank.js';
 import { runPrimer3, CONDITION_TEXT } from './primer3.js';
 import { cleanSequence } from './seq.js';
 
@@ -103,7 +104,7 @@ function pairRowHtml(p, i, sel) {
   <td class="seq">${esc(p.forward.seq)}</td><td class="seq">${esc(p.reverse.seq)}</td>
   <td class="num">${p.forward.length}/${p.reverse.length}</td><td class="num">${f1(p.forward.gc)}/${f1(p.reverse.gc)}</td>
   <td class="num">${f1(p.forward.tm)}/${f1(p.reverse.tm)}</td><td class="num">${p.productSize}</td>
-  <td class="num">${f2(p.penalty)}</td><td class="num">${f1(Math.max(p.forward.hairpin, p.reverse.hairpin))}</td><td class="num">${f1(p.complAny)}/${f1(p.complEnd)}</td></tr>`;
+  <td class="num">${f2(lastDesign.ranked ? p.score : p.penalty)}</td><td class="num">${f1(Math.max(p.forward.hairpin, p.reverse.hairpin))}</td><td class="num">${f1(p.complAny)}/${f1(p.complEnd)}</td></tr>`;
 }
 function renderDesign(sel = 0) {
   const d = lastDesign;
@@ -112,10 +113,10 @@ function renderDesign(sel = 0) {
   const items = [{ start: p.forward.start, end: p.forward.end, cls: 'f', label: 'Forward' }, { start: p.reverse.start, end: p.reverse.end, cls: 'r', label: 'Reverse' }];
   const prod = { start: p.forward.start, end: p.reverse.end };
   $('ds-out').innerHTML = `${msgs(d.warnings, 'warn')}
-  <div class="card"><div class="summary"><div><div class="big">${d.pairs.length}쌍</div><div class="hint">Primer3 가 반환한 후보 (순위 = Primer3 쌍 penalty 낮은 순)</div></div></div>
+  <div class="card"><div class="summary"><div><div class="big">${d.pairs.length}쌍</div><div class="hint">${d.ranked ? `Primer3 통과 후보 ${d.poolPairs.toLocaleString()}쌍 중 선호도 점수 상위 (점수가 클수록 논문 프라이머와 비슷한 특성)` : 'Primer3 가 반환한 후보 (순위 = Primer3 쌍 penalty 낮은 순)'}</div></div></div>
   ${mapHtml(d.templateLength, items, prod)}
   <p class="hint">선택한 후보: ${p.rank}위 · 산물 ${p.forward.start}–${p.reverse.end} · 아래 표의 행을 눌러 바꿀 수 있어요.</p>
-  <div class="tablewrap"><table><thead><tr><th class="num">순위</th><th>Forward (5′→3′)</th><th>Reverse (5′→3′)</th><th class="num">길이 F/R</th><th class="num">GC% F/R</th><th class="num">Tm °C F/R</th><th class="num">산물 bp</th><th class="num">Primer3 penalty</th><th class="num">헤어핀 Tm 최대</th><th class="num">쌍 다이머 Tm 전체/3′</th></tr></thead>
+  <div class="tablewrap"><table><thead><tr><th class="num">순위</th><th>Forward (5′→3′)</th><th>Reverse (5′→3′)</th><th class="num">길이 F/R</th><th class="num">GC% F/R</th><th class="num">Tm °C F/R</th><th class="num">산물 bp</th><th class="num">${d.ranked ? '선호도 점수' : 'Primer3 penalty'}</th><th class="num">헤어핀 Tm 최대</th><th class="num">쌍 다이머 Tm 전체/3′</th></tr></thead>
   <tbody>${d.pairs.map((x, i) => pairRowHtml(x, i, sel)).join('')}</tbody></table></div>
   <div class="actions"><button class="ghost" id="ds-csv" type="button">CSV 내려받기</button></div>
   <p class="hint">penalty 는 Primer3 가 계산한 값으로 낮을수록 설정한 최적 조건에 가까워요(실험 성공 확률이 아니에요). 헤어핀·다이머 Tm 은 Primer3 열역학 정렬 결과(°C)예요. ${esc(CONDITION_TEXT)}. 설정: 길이 ${d.settings.minSize}–${d.settings.maxSize}, GC ${d.settings.minGc}–${d.settings.maxGc}%, Tm ${d.settings.minTm}–${d.settings.maxTm} °C, 산물 ${d.settings.productMin}–${d.settings.productMax} bp, 쌍 Tm 차이 ≤ ${d.settings.maxTmDiff} °C.</p></div>`;
@@ -139,7 +140,17 @@ async function runDesign() {
     const ts = $('ds-ts').value.trim();
     const tl = $('ds-tl').value.trim();
     const target = ts && tl ? { start: Number(ts), length: Number(tl) } : null;
-    const d = await designPrimers($('ds-template').value, readDsSettings(), { target });
+    let d;
+    if ($('ds-ranked').checked) {
+      const t = cleanSequence($('ds-template').value, { allowN: true, label: '타깃 DNA 서열' });
+      const st = readDsSettings();
+      const errs = t.error ? [t.error] : t.seq.length > 2000 ? ['선호도 점수 정렬은 서열 2,000 nt 이하에서만 쓸 수 있어요. 서열을 줄이거나 옵션을 꺼 주세요.'] : validateSettings(st);
+      if (errs.length) { $('ds-out').innerHTML = msgs(errs, 'bad'); return; }
+      if (!models) models = await (await fetch('data/model.json')).json();
+      const r = await designRanked(t.seq, st, models.final, st.numReturn);
+      d = { errors: [], warnings: [...t.warnings, ...(r.truncated ? ['후보가 너무 많아 일부만 사용했어요. 서열을 줄이면 더 정확해요.'] : [])], templateLength: t.seq.length, settings: st, pairs: r.pairs, poolPairs: r.poolPairs, ranked: true, explain: '' };
+      if (target) d.warnings.push('선호도 정렬에서는 “반드시 포함할 구간” 설정을 쓰지 않아요.');
+    } else d = await designPrimers($('ds-template').value, readDsSettings(), { target });
     if (d.errors.length) { $('ds-out').innerHTML = msgs(d.errors, 'bad'); return; }
     if (!d.pairs.length) {
       $('ds-out').innerHTML = msgs(['조건을 만족하는 프라이머 쌍을 찾지 못했어요. Tm·GC 범위나 산물 길이 범위를 넓혀 보세요.'], 'warn') + `<div class="card"><h3>Primer3 가 제외한 이유</h3><pre class="seq" style="white-space:pre-wrap">${esc(d.explain)}</pre></div>`;
@@ -153,30 +164,60 @@ async function runDesign() {
 }
 
 /* ---------- 기능 3 ---------- */
+let models = null;
 const allEntries = () => [...dataset, ...custom];
 function renderDataTable() {
   const rows = allEntries();
   $('ev-count').textContent = `(${rows.length}개)`;
   $('ev-data').innerHTML = `<thead><tr><th>이름</th><th>Forward (논문)</th><th>Reverse (논문)</th><th>타깃</th><th>출처·근거</th></tr></thead><tbody>${rows.map((e) => `<tr><td>${esc(e.name)}</td><td class="seq">${esc(e.forward)}</td><td class="seq">${esc(e.reverse)}</td><td>${esc(e.targetLabel || '직접 입력')}<br><small>${cleanSequence(e.template, { allowN: true }).seq.length.toLocaleString()} nt</small></td><td>${esc(e.reference)}${e.evidence ? `<br><small>${esc(e.evidence)}</small>` : ''}</td></tr>`).join('')}</tbody>`;
 }
-function rankCell(r) { return r === null ? '<span class="badge b-bad">50위 안에 없음</span>' : `<span class="badge ${r <= 10 ? 'b-good' : 'b-warn'}">${r}위</span>`; }
+const pct = (v) => (v === null || v === undefined ? '–' : v < 10 ? v.toFixed(1) + '%' : v.toFixed(0) + '%');
+function methodCard(title, m, n) {
+  if (!m) return '';
+  const w = (p) => `${m.within[p]}/${m.n}`;
+  return `<div class="card"><h3>${title}</h3><div class="stats">
+    <div class="stat"><b>${m.top[1]}/${m.n}</b><span>Top-1 (${(100 * m.top[1] / m.n).toFixed(1)}%)</span></div>
+    <div class="stat"><b>${m.top[5]}/${m.n}</b><span>Top-5 (${(100 * m.top[5] / m.n).toFixed(1)}%)</span></div>
+    <div class="stat"><b>${m.top[10]}/${m.n}</b><span>Top-10 (${(100 * m.top[10] / m.n).toFixed(1)}%)</span></div>
+    <div class="stat"><b>${pct(m.medianPct)}</b><span>논문 쌍 순위의 중앙값(전체 후보 중 상위 %, 작을수록 좋음)</span></div></div>
+    <p class="hint">전체 후보의 상위 1% 안 ${w(1)} · 5% 안 ${w(5)} · 10% 안 ${w(10)} · 25% 안 ${w(25)} (무작위로 정렬하면 각각 평균 1·5·10·25% 정도)</p></div>`;
+}
+function renderPoolSummary(sum, title, note) {
+  return `<div class="card"><h3>${title}</h3><p>평가에 사용한 논문 프라이머 쌍 <b>${sum.valid}</b>쌍${sum.outOfPool ? ` (후보 풀에 논문 프라이머가 없어 제외 ${sum.outOfPool}쌍)` : ''}. ${note || ''}</p></div>
+  <div class="cols">${methodCard('Primer3 기본 순위', sum.primer3)}${methodCard('선호도 점수 순위', sum.learned)}</div>`;
+}
+const rk = (x) => (x ? `<b>${x.rank.toLocaleString()}</b>위<br><small>상위 ${pct(x.percentile)}</small>` : '–');
+function poolTable(results) {
+  return `<div class="tablewrap"><table><thead><tr><th>이름</th><th>논문 Forward / Reverse</th><th class="num">후보 쌍 수</th><th>Primer3 기본 순위</th><th>선호도 점수 순위</th></tr></thead><tbody>
+  ${results.map((r) => r.status !== 'ok' ? `<tr><td>${esc(r.name)}</td><td class="seq">${esc(r.forward)}<br>${esc(r.reverse)}</td><td colspan="3"><span class="badge b-warn">평가 제외</span> ${r.status === 'outOfPool' ? '논문 프라이머가 Primer3 통과 후보에 없어요(Tm·GC·길이 범위 밖이거나 구조 기준 초과).' : esc(r.message || '')}</td></tr>` : `<tr class="${r.learned && r.learned.rank <= 10 ? 'hit' : ''}"><td>${esc(r.name)}</td><td class="seq">${esc(r.forward)}<br>${esc(r.reverse)}</td><td class="num">${r.poolPairs.toLocaleString()}</td><td>${rk(r.primer3)}</td><td>${rk(r.learned)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+async function loadBenchmark() {
+  try {
+    const b = await (await fetch('data/benchmark_results.json')).json();
+    $('ev-bench').innerHTML = `${renderPoolSummary(b.summary, `전체 벤치마크 (사전 계산, ${b.summary.total}쌍 중)`, `논문 ${b.numPapers}편에서 자동 수집한 쌍과 직접 확인한 13쌍이에요. 선호도 점수는 <b>평가하는 유전자를 빼고 학습한</b> 점수로만 순위를 매겼어요(5-겹 교차검증). 생성일 ${esc(b.generated)}.`)}
+    <details class="card"><summary>항목별 결과 보기</summary>${poolTable(b.results)}</details>
+    <div class="msg info">읽는 법: 두 방법 모두 무작위(중앙값 50%)보다 훨씬 위쪽에 두지만, 서열이 완전히 같은 쌍을 Top-10 안에 올리는 경우는 드물어요. 선호도 점수는 상위 5%·10% 안에 드는 쌍을 늘렸지만 Top-1/5/10 에서는 Primer3 기본 순위보다 낫지 않았어요. 서열이 완전히 같은지만 보는 평가예요. 순위가 낮은 쌍이 PCR 에서 실패한다는 뜻이 아니고, 이 수치는 실험 성공률이 아니에요. 논문 프라이머는 사람이 경험과 도구로 고른 것이라 “그 쌍을 얼마나 닮은 후보를 위쪽에 두는가”를 보는 참고 지표예요. 자동 수집한 쌍은 서열이 해당 RefSeq 에 정확히 한 쌍으로 결합하는 것만 확인했고 사람이 논문마다 읽어 확인하지는 않았어요.</div>`;
+  } catch { $('ev-bench').innerHTML = ''; }
+}
 async function runEval() {
   const btn = $('ev-run');
   btn.disabled = true;
-  const scope = $('ev-scope').value;
-  const flank = Math.max(0, Number($('ev-flank').value) || 0);
   try {
+    if (!models) models = await (await fetch('data/model.json')).json();
     const entries = allEntries();
-    const results = await evaluateAll(entries, { scope, flank }, (i, n, e) => { $('ev-prog').textContent = e ? `계산 중 ${i + 1}/${n}: ${e.name}` : ''; });
-    const s = summarize(results);
-    const stat = (k) => { const x = s.rates[k]; return `<div class="stat"><b>${x.rate === null ? '–' : (x.rate * 100).toFixed(1) + '%'}</b><span>Top-${k} Inclusion Rate (${x.hit}/${x.n}쌍)</span></div>`; };
-    $('ev-out').innerHTML = `<div class="card"><h3>평가 요약</h3>
-    <div class="stats"><div class="stat"><b>${s.valid}</b><span>평가에 사용한 프라이머 쌍${s.excluded ? ` (제외 ${s.excluded})` : ''}</span></div>${KS.map(stat).join('')}</div>
-    <p class="hint">조건: ${scope === 'full' ? '논문 타깃 서열 전체' : `증폭 구간 ± ${flank} nt`}로 설계 · 후보 ${EVAL_DESIGN.numReturn}쌍 · 길이 ${EVAL_DESIGN.minSize}–${EVAL_DESIGN.maxSize} nt, Tm ${EVAL_DESIGN.minTm}–${EVAL_DESIGN.maxTm} °C, GC ${EVAL_DESIGN.minGc}–${EVAL_DESIGN.maxGc}%, 산물 ${EVAL_DESIGN.productMin}–${EVAL_DESIGN.productMax} bp, 쌍 Tm 차이 ≤ ${EVAL_DESIGN.maxTmDiff} °C (모든 항목에 동일). 50위 안에 없는 경우는 Top-k 미포함으로 계산해요. 보조 지표는 Forward 5′ 끝과 Reverse 5′ 끝이 각각 실제 위치의 ±${NEAR_TOL} nt 안인 후보의 순위로, 서열이 완전히 같지는 않아도 같은 자리를 겨냥했는지 보려는 참고용이에요(Top-k 비율에는 쓰지 않아요): 10위 안 ${s.near.top10}/${s.valid}쌍, 50위 안 ${s.near.top50}/${s.valid}쌍.</p>
-    <div class="tablewrap"><table><thead><tr><th>이름</th><th>실제 Forward / Reverse</th><th class="num">실제 산물</th><th>쌍 일치 순위</th><th>Forward 단독</th><th>Reverse 단독</th><th>보조: 위치 근접 <small>(±${NEAR_TOL} nt)</small></th><th>Primer3 1위 후보</th></tr></thead><tbody>
-    ${results.map((r) => r.status !== 'ok' ? `<tr><td>${esc(r.name)}</td><td colspan="7"><span class="badge b-bad">평가 제외</span> ${esc(r.message)}</td></tr>` : `<tr class="${r.pairRank && r.pairRank <= 10 ? 'hit' : ''}"><td>${esc(r.name)}<br><small>설계 서열 ${r.designLength.toLocaleString()} nt · 후보 ${r.numCandidates}쌍</small></td><td class="seq">${esc(r.forward)}<br>${esc(r.reverse)}</td><td class="num">${r.actualSize} bp</td><td>${rankCell(r.pairRank)}</td><td>${rankCell(r.forwardRank)}</td><td>${rankCell(r.reverseRank)}</td><td>${rankCell(r.nearRank)}</td><td class="seq">${r.top1 ? `${esc(r.top1.f)}<br>${esc(r.top1.r)}<br>${r.top1.size} bp` : '–'}</td></tr>`).join('')}
-    </tbody></table></div>
-    <div class="msg info" style="margin-top:12px">이 평가는 <b>서열이 완전히 같은지</b>만 봐요. 일치하지 않는 후보가 PCR 에서 실패한다는 뜻은 아니고, 이 수치를 실제 PCR 성공률이나 실험적 검증 결과로 해석하면 안 돼요. 항목 수가 적어 비율의 불확실성도 커요.</div></div>`;
+    const results = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      $('ev-prog').textContent = `계산 중 ${i + 1}/${entries.length}: ${e.name}`;
+      await new Promise((r) => setTimeout(r, 0));
+      const fold = models.foldOf[e.id];
+      const model = fold === undefined ? models.final : models.folds[fold];
+      const r = await evaluateEntryPool(e, model);
+      if (fold === undefined) r.note = '학습에 쓰이지 않은 새 데이터';
+      results.push(r);
+    }
+    const s = summarizePool(results);
+    $('ev-out').innerHTML = `${renderPoolSummary(s, '실행 결과', '선호도 점수는 해당 유전자를 학습에서 뺀 모델을 썼어요. 내가 추가한 데이터는 전체 데이터로 학습한 모델을 써요.')}<div class="card">${poolTable(results)}</div>`;
     $('ev-prog').textContent = '';
   } catch (e) {
     $('ev-out').innerHTML = msgs([`평가 중 오류가 났어요: ${e.message}`], 'bad');
@@ -205,10 +246,11 @@ async function renderAbout() {
 /* ---------- 시작 ---------- */
 async function init() {
   buildDsFields();
-  $('ev-cond').textContent = `고정 설계 조건: 길이 ${EVAL_DESIGN.minSize}–${EVAL_DESIGN.maxSize} nt, Tm ${EVAL_DESIGN.minTm}–${EVAL_DESIGN.maxTm} °C, GC ${EVAL_DESIGN.minGc}–${EVAL_DESIGN.maxGc}%, 산물 ${EVAL_DESIGN.productMin}–${EVAL_DESIGN.productMax} bp, 후보 ${EVAL_DESIGN.numReturn}쌍. 모든 항목에 같은 조건을 써요.`;
+  $('ev-cond').textContent = `후보 풀 조건: 길이 ${POOL_SETTINGS.minSize}–${POOL_SETTINGS.maxSize} nt, Tm ${POOL_SETTINGS.minTm}–${POOL_SETTINGS.maxTm} °C, GC ${POOL_SETTINGS.minGc}–${POOL_SETTINGS.maxGc}%, 산물 ${POOL_SETTINGS.productMin}–${POOL_SETTINGS.productMax} bp, 쌍 Tm 차이 ≤ ${POOL_SETTINGS.maxTmDiff} °C. 모든 항목에 같은 조건이에요.`;
   try { dataset = (await (await fetch('data/eval_dataset.json')).json()).entries; } catch { dataset = []; }
   renderDataTable();
   renderAbout();
+  loadBenchmark();
   const ex = dataset.find((e) => e.id === AN_EX_ID) || dataset[0];
   const loadEx = (prefix) => {
     if (!ex) return;

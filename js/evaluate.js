@@ -2,6 +2,7 @@
 
 import { cleanSequence, findSites, findProducts } from './seq.js';
 import { designPrimers, DEFAULT_DESIGN } from './design.js';
+import { buildPool, rankPairs, baselineScorer, makeScorer, POOL_SETTINGS } from './rerank.js';
 
 // 모든 평가 항목에 똑같이 적용하는 고정 설계 조건 (정답을 보고 항목별로 바꾸지 않는다)
 export const EVAL_DESIGN = {
@@ -92,4 +93,59 @@ export async function evaluateAll(entries, opts = {}, onProgress = () => {}) {
   }
   onProgress(entries.length, entries.length, null);
   return results;
+}
+
+function hash32(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+/** 증폭 구간 앞뒤로 항목마다 다른(이름에서 정해지는) 50–300 nt 를 붙인 "인근 서열". 정답 위치가 창의 정중앙이 되지 않게 한다. */
+export function windowFor(full, entry, minFlank = 50, maxFlank = 300) {
+  const f = full.indexOf(entry.forward);
+  const rcR = [...entry.reverse].reverse().map((c) => ({ A: 'T', C: 'G', G: 'C', T: 'A' }[c])).join('');
+  const r = full.indexOf(rcR);
+  const h = hash32(entry.id);
+  const left = minFlank + (h % (maxFlank - minFlank + 1));
+  const right = minFlank + (Math.imul(h, 2654435761) >>> 0) % (maxFlank - minFlank + 1);
+  const start = Math.max(0, f - left);
+  const end = Math.min(full.length, r + entry.reverse.length + right);
+  return { seq: full.slice(start, end), offset: start, left, right };
+}
+
+/**
+ * 후보 풀 방식 평가: Primer3 가 통과시킨 모든 올리고로 만든 모든 쌍 중에서,
+ * 논문 쌍이 Primer3 기본 순위와 학습 점수 순위에서 각각 몇 번째인지 계산한다.
+ */
+export async function evaluateEntryPool(entry, model, { fullTemplate = null, pool: cached = null } = {}) {
+  const base = { id: entry.id, name: entry.name, gene: entry.gene, forward: entry.forward, reverse: entry.reverse, reference: entry.reference };
+  const full = cleanSequence(fullTemplate ?? entry.template, { allowN: true }).seq;
+  const w = windowFor(full, entry);
+  const pool = cached ?? (await buildPool(w.seq));
+  const scorers = { base: baselineScorer };
+  if (model) { const m = makeScorer(model); scorers.learned = { oligo: m.oligoScore, pair: m.pairScore }; }
+  const r = rankPairs(pool, POOL_SETTINGS, scorers, { topK: 10, trueF: entry.forward, trueR: entry.reverse });
+  if (!r.trueInPool) return { ...base, status: 'outOfPool', poolPairs: r.total, windowLength: w.seq.length };
+  const mk = (x) => {
+    const rank = x.rank + Math.floor(x.ties / 2);
+    return { rank, percentile: (100 * rank) / r.total };
+  };
+  const out = { ...base, status: 'ok', poolPairs: r.total, windowLength: w.seq.length, primer3: mk(r.base) };
+  if (r.learned) out.learned = mk(r.learned);
+  return out;
+}
+
+export function summarizePool(results) {
+  const ok = results.filter((r) => r.status === 'ok');
+  const med = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2 : null; };
+  const one = (key) => {
+    const rs = ok.filter((r) => r[key]);
+    if (!rs.length) return null;
+    const o = { n: rs.length, medianPct: med(rs.map((r) => r[key].percentile)), top: {}, within: {} };
+    for (const k of KS) o.top[k] = rs.filter((r) => r[key].rank <= k).length;
+    for (const p of [1, 5, 10, 25]) o.within[p] = rs.filter((r) => r[key].percentile <= p).length;
+    return o;
+  };
+  return { total: results.length, valid: ok.length, outOfPool: results.length - ok.length, primer3: one('primer3'), learned: one('learned') };
 }

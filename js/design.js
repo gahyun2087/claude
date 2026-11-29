@@ -25,7 +25,7 @@ export function validateSettings(s) {
   if (!(s.minSize >= 10 && s.maxSize <= 36)) e.push('프라이머 길이는 10–36 nt 사이로 설정해 주세요(Primer3 한계 36 nt).');
   if (!(s.minGc >= 0 && s.maxGc <= 100 && s.minGc <= s.maxGc)) e.push('GC% 범위가 올바르지 않아요.');
   if (!(s.productMin > 0 && s.productMin <= s.productMax)) e.push('PCR 산물 길이 범위가 올바르지 않아요.');
-  if (!(Number.isInteger(s.numReturn) && s.numReturn >= 1 && s.numReturn <= 200)) e.push('후보 개수는 1–200 사이 정수로 입력해 주세요.');
+  if (!(Number.isInteger(s.numReturn) && s.numReturn >= 1 && s.numReturn <= 1000)) e.push('후보 개수는 1–1000 사이 정수로 입력해 주세요.');
   if (!(s.maxTmDiff >= 0)) e.push('Tm 차이 상한이 올바르지 않아요.');
   return e;
 }

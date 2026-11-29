@@ -61,6 +61,7 @@
         <div><label for="ds-tl">길이(nt)</label><input id="ds-tl" type="number" min="1" inputmode="numeric"></div>
       </div>
     </fieldset>
+    <label class="check"><input type="checkbox" id="ds-ranked"> 논문 프라이머 선호도 점수로 정렬 <small>Primer3 가 통과시킨 모든 쌍을 학습 점수로 다시 정렬해요(서열 2,000 nt 이하, 몇 초 걸려요). 끄면 Primer3 순위 그대로예요.</small></label>
     <div class="actions"><button id="ds-run" class="primary" type="button">후보 설계</button><button id="ds-reset" class="ghost" type="button">기본값으로</button></div>
   </div>
   <div id="ds-out" aria-live="polite"></div>
@@ -70,23 +71,24 @@
 <section id="panel-evaluation" role="tabpanel" aria-labelledby="tab-evaluation" hidden>
   <div class="card">
     <h2>논문 프라이머로 설계 결과 평가</h2>
-    <p>논문에서 실제 PCR 에 쓰인 프라이머를 <b>설계 단계에는 알려 주지 않고</b>, 타깃 서열만으로 후보 50개를 만든 뒤 실제 프라이머와 <b>서열이 완전히 같은 쌍</b>이 몇 위인지 확인해요.</p>
-    <div class="grid3">
-      <div>
-        <label for="ev-scope">설계에 쓰는 서열 범위</label>
-        <select id="ev-scope">
-          <option value="full">논문의 타깃 서열 전체</option>
-          <option value="window">증폭 구간 앞뒤 일부만 (정답 위치를 아는 쉬운 조건)</option>
-        </select>
-      </div>
-      <div><label for="ev-flank">앞뒤 여유(nt) <small>위에서 ‘일부만’ 선택 시</small></label><input id="ev-flank" type="number" value="150" min="0"></div>
-    </div>
+    <p>논문에서 실제 PCR 에 쓰인 프라이머를 <b>설계 단계에는 알려 주지 않고</b>, 그 프라이머 인근 서열(앞뒤 50–300 nt, 항목마다 다르게)만 넣었을 때 Primer3 가 통과시킨 <b>모든 프라이머 쌍</b> 중에서 논문 쌍이 몇 번째로 제안되는지 봐요. 비교 대상은 두 가지예요.</p>
+    <ul>
+      <li><b>Primer3 기본 순위</b>: Primer3 가 매기는 쌍 penalty 순서(기능 2 와 같은 순서)</li>
+      <li><b>선호도 점수 순위</b>: 논문 프라이머 데이터로 학습한 점수로 같은 후보 풀을 다시 정렬 (유전자 단위 교차검증)</li>
+    </ul>
+    <div class="msg info">후보 풀은 보통 수십만 쌍이라 서열이 완전히 같은 쌍이 Top-10 에 들기는 원래 어려워요. 그래서 Top-k 와 함께 <b>전체 후보 중 상위 몇 %</b> 에 들었는지(무작위 = 50%)도 같이 봐요.</div>
+  </div>
+  <div id="ev-bench" aria-live="polite"></div>
+  <div class="card">
+    <h3>직접 실행해 보기</h3>
     <p class="hint" id="ev-cond"></p>
+    <label for="ev-set">평가할 데이터</label>
+    <select id="ev-set"><option value="manual">논문 본문에서 직접 확인한 13쌍 (약 1분)</option></select>
     <div class="actions"><button id="ev-run" class="primary" type="button">평가 실행</button><span id="ev-prog" class="prog" role="status"></span></div>
   </div>
   <div id="ev-out" aria-live="polite"></div>
   <div class="card">
-    <h3>평가 데이터 <span id="ev-count"></span></h3>
+    <h3>직접 확인한 평가 데이터 <span id="ev-count"></span></h3>
     <div class="tablewrap"><table id="ev-data"></table></div>
     <details class="custom">
       <summary>내 평가 데이터 추가</summary>

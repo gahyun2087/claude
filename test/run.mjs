@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { reverseComplement, cleanSequence, findSites, findProducts } from '../js/seq.js';
 import { analyzePrimers } from '../js/analysis.js';
 import { designPrimers } from '../js/design.js';
-import { evaluateAll, summarize } from '../js/evaluate.js';
+import { evaluateAll, summarize, windowFor, evaluateEntryPool, summarizePool } from '../js/evaluate.js';
+import { buildPool, rankPairs, baselineScorer, makeScorer, POOL_SETTINGS } from '../js/rerank.js';
 
 const data = JSON.parse(readFileSync(new URL('../data/eval_dataset.json', import.meta.url))).entries;
 let pass = 0, fail = 0;
@@ -71,6 +72,23 @@ for (const scope of ['full', 'window']) {
   console.log('  ' + [1, 5, 10].map((k) => `Top-${k} ${s.rates[k].hit}/${s.rates[k].n} = ${(s.rates[k].rate * 100).toFixed(1)}%`).join(' | '));
   ok(s.valid === data.length, `평가(${scope}) 항목 모두 유효`);
 }
+// 5. 후보 풀 방식 평가
+{
+  const e = data[3];
+  const w = windowFor(e.template, e);
+  ok(w.seq.includes(e.forward) && w.left >= 50 && w.left <= 300 && w.right >= 50 && w.right <= 300, '인근 서열 창이 정답을 포함하고 앞뒤 50–300 nt');
+  const pool = await buildPool(w.seq);
+  const rk = rankPairs(pool, POOL_SETTINGS, { base: baselineScorer }, { topK: 10 });
+  const d = await designPrimers(w.seq, { ...POOL_SETTINGS, numReturn: 10 });
+  ok(d.pairs.every((p, i) => p.forward.seq === rk.base.top[i].forward.seq && p.reverse.seq === rk.base.top[i].reverse.seq), 'Primer3 기본 순위 재현: 풀 방식 상위 10쌍이 Primer3 쌍 설계 결과와 같음');
+  const model = JSON.parse(readFileSync(new URL('../data/model.json', import.meta.url))).final;
+  const ev = await evaluateEntryPool(e, model);
+  ok(ev.status === 'ok' && ev.primer3.rank >= 1 && ev.learned.rank >= 1 && ev.learned.percentile <= 100, '풀 평가가 순위와 백분위를 반환');
+  const sum = summarizePool([ev]);
+  ok(sum.valid === 1 && sum.primer3.n === 1, '풀 평가 요약');
+}
+const bench = JSON.parse(readFileSync(new URL('../data/benchmark_results.json', import.meta.url)));
+ok(bench.summary.valid > 100 && bench.summary.valid + bench.summary.outOfPool === bench.summary.total, '벤치마크 결과 파일의 건수 일치');
 const bogus = await evaluateAll([{ ...data[0], forward: 'ACGTACGTACGTACGTACGT' }], {});
 ok(bogus[0].status === 'invalid', '타깃에 없는 실제 프라이머는 평가에서 제외');
 console.log(`\n${pass} 통과, ${fail} 실패`);
